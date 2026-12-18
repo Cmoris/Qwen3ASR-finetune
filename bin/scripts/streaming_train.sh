@@ -1,3 +1,4 @@
+# Append --disable_events for ASR-only supervision with speaker tags.
 export CUDA_VISIBLE_DEVICES=2,3
 torchrun --nproc_per_node=2 train.py \
   --deepspeed ./scripts/zero2.json \
@@ -13,4 +14,4 @@ torchrun --nproc_per_node=2 train.py \
   --epochs 4 \
   --save_steps 1000 \
   --report_to tensorboard \
-  --resume 1
+  --resume 1 "$@"

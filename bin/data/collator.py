@@ -128,79 +128,40 @@ class DataCollatorForDualChannelQwen3ASRFinetuning:
     processor: Any
     eos_text: str = "<|im_end|>"
 
-    def __call__(self, features: List[Dict[str, Any]]) -> Dict[str, torch.Tensor]:
-        prefix_texts = [f["prefix_text"] for f in features]
-        targets = [f["target"] for f in features]
-        conv_ids = [f["conv_id"] for f in features]
+    inference_mode: bool = False
 
-        # 每条样本可以有多个 audio，batch 内展开
-        audios = []
-        for f in features:
-            audios.extend(f["audios"])
-
-        # 和官方逻辑一致：full = prefix + target + eos
-        full_texts = [
-            pfx + tgt + self.eos_text
-            for pfx, tgt in zip(prefix_texts, targets)
-        ]
-
-        full_inputs = self.processor(
-            text=full_texts,
-            audio=audios,
-            return_tensors="pt",
-            padding=True,
-            truncation=False,
+    def _encode(self, texts, audios):
+        inputs = self.processor(
+            text=texts, audio=audios, return_tensors="pt", padding=True, truncation=False,
         )
-        
-        prefix_inputs = self.processor(
-            text=prefix_texts,
-            audio=audios,
-            return_tensors="pt",
-            padding=True,
-            truncation=False,
-        )
-        
         if self.use_pos_emb:
-            audio_pad_id = self.processor.tokenizer.encode("<|audio_pad|>")[0]
-            audio_start_id = self.processor.tokenizer.encode("<|audio_start|>")[0]
-            audio_end_id = self.processor.tokenizer.encode("<|audio_end|>")[0]
-
-            position_ids = build_dual_channel_position_ids(
-                input_ids=full_inputs["input_ids"],
-                attention_mask=full_inputs["attention_mask"],
-                audio_pad_id=audio_pad_id,
-                audio_start_id=audio_start_id,
-                audio_end_id=audio_end_id,
-                num_channels=2,
-                include_audio_boundary_tokens=True,
+            tokenizer = self.processor.tokenizer
+            inputs["position_ids"] = build_dual_channel_position_ids(
+                input_ids=inputs["input_ids"],
+                attention_mask=inputs["attention_mask"],
+                audio_pad_id=tokenizer.convert_tokens_to_ids(tokenizer.audio_token),
+                audio_start_id=tokenizer.convert_tokens_to_ids(tokenizer.audio_bos_token),
+                audio_end_id=tokenizer.convert_tokens_to_ids(tokenizer.audio_eos_token),
             )
-
-            full_inputs["position_ids"] = position_ids
-            prefix_inputs["position_ids"] = position_ids
-        
         if self.use_channel_emb:
-            audio_nums = full_inputs['feature_attention_mask'].size(0)
-            audio_channel_ids = torch.tensor([0,1]*(audio_nums//2), dtype=torch.long)
-            
-            full_inputs["audio_channel_ids"] = audio_channel_ids
-            prefix_inputs["audio_channel_ids"] = audio_channel_ids
-        
-        prefix_lens = prefix_inputs["attention_mask"].sum(dim=1).tolist()
+            inputs["audio_channel_ids"] = torch.arange(len(audios)) % 2
+        return inputs
 
-        labels = full_inputs["input_ids"].clone()
+    def __call__(self, features: List[Dict[str, Any]]) -> Dict[str, Any]:
+        prefixes = [f["prefix_text"] for f in features]
+        targets = [f["target"] for f in features]
+        audios = [audio for f in features for audio in f["audios"]]
+        prefix_inputs = self._encode(prefixes, audios)
+        meta = dict(prefix_texts=prefixes, target_texts=targets,
+                    conv_ids=[f["conv_id"] for f in features])
+        if self.inference_mode:
+            return dict(prefix_inputs=prefix_inputs, **meta)
 
-        for i, pl in enumerate(prefix_lens):
-            labels[i, :pl] = -100
-
-        pad_id = self.processor.tokenizer.pad_token_id
-        if pad_id is not None:
-            labels[labels == pad_id] = -100
-
-        full_inputs["labels"] = labels
-        full_inputs["prefix_inputs"] = prefix_inputs
-        full_inputs["prefix_texts"] = prefix_texts
-        full_inputs["target_texts"] = targets
-        full_inputs["conv_ids"] = conv_ids
-        
-        return full_inputs
-    
+        full = self._encode([p + t + self.eos_text for p, t in zip(prefixes, targets)], audios)
+        # Count only real tokens, independently of the padding side and EOS token ID.
+        valid = full["attention_mask"].bool()
+        lengths = prefix_inputs["attention_mask"].sum(dim=1, keepdim=True)
+        supervised = valid & (valid.long().cumsum(dim=1) > lengths)
+        full["labels"] = full["input_ids"].masked_fill(~supervised, -100)
+        full.update(meta)
+        return full

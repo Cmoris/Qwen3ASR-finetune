@@ -6,10 +6,10 @@ from pathlib import Path
 from collections import defaultdict
 from types import MethodType
 
-from transformers import AutoProcessor
-
 from qwen_asr import Qwen3ASRModel
 
+from constants import dialogue_prompt
+from inference.streaming_eval import add_streaming_arguments, run_streaming_case
 from data import DualChannelConvDataset
 from infer_utils import speaker_cer, special_token_f1_sequence
 from inference import (
@@ -50,8 +50,8 @@ def normalize_text_for_eval(text: str) -> str:
 
     text = str(text).strip()
 
-    # if "<asr_text>" in text:
-    #     text = text.split("<asr_text>", 1)[1]
+    if "<asr_text>" in text:
+        text = text.split("<asr_text>", 1)[1]
 
     # 防止有些输出带类似前缀
     if "text=" in text and "<speaker_" in text:
@@ -80,60 +80,19 @@ def make_json_serializable(obj):
     return obj
 
 
-def compute_metrics(pred_text: str, ref_text: str):
+def compute_metrics(pred_text: str, ref_text: str, disable_events=False):
     pred_text = normalize_text_for_eval(pred_text)
     ref_text = normalize_text_for_eval(ref_text)
 
     cer_res = speaker_cer(pred_text, ref_text)
+    if disable_events:
+        return {"speaker_cer": cer_res}
     f1_res = special_token_f1_sequence(pred_text, ref_text)
 
     return {
         "speaker_cer": cer_res,
         "special_token_f1_sequence": f1_res,
     }
-
-
-def run_streaming_case(
-    asr: Qwen3ASRModel,
-    wav16k_a: np.ndarray,
-    wav16k_b: np.ndarray,
-    step_ms: int,
-    query: str,
-) -> str:
-    sr = 16000
-    step = int(round(step_ms / 1000.0 * sr))
-
-    print(f"\n===== streaming step = {step_ms} ms =====")
-
-    state = asr.init_streaming_state(
-        unfixed_chunk_num=2,
-        unfixed_token_num=5,
-        chunk_size_sec=2,
-        context=query,
-    )
-
-    pos = 0
-    call_id = 0
-
-    while pos < wav16k_a.shape[0] and pos < wav16k_b.shape[0]:
-        seg_a = wav16k_a[pos: pos + step]
-        seg_b = wav16k_b[pos: pos + step]
-        pos += seg_a.shape[0]
-        call_id += 1
-
-        asr.streaming_transcribe(seg_a, seg_b, state)
-
-        print(
-            f"[call {call_id:03d}] "
-            f"language={state.language!r} "
-            f"text={state.text!r}"
-        )
-
-    asr.finish_streaming_transcribe(state)
-
-    print(f"[final] language={state.language!r} text={state.text!r}")
-
-    return state.text
 
 
 def update_summary(summary, step_ms: int, metrics: dict):
@@ -169,6 +128,10 @@ def update_summary(summary, step_ms: int, metrics: dict):
             item["speaker"][spk]["edits"] += int(cer[spk].get("edits", 0))
             item["speaker"][spk]["ref_chars"] += int(cer[spk].get("ref_chars", 0))
 
+    if "special_token_f1_sequence" not in metrics:
+        item.pop("special_sequence", None)
+        item.pop("special_token_classification", None)
+        return
     f1 = metrics["special_token_f1_sequence"]
 
     # 兼容你之前那个函数的字段名
@@ -191,6 +154,8 @@ def finalize_summary(summary):
             ref_chars = stat["ref_chars"]
             stat["cer"] = edits / max(ref_chars, 1)
 
+        if "special_sequence" not in item:
+            continue
         s = item["special_sequence"]
         tp, fp, fn = s["tp"], s["fp"], s["fn"]
 
@@ -243,12 +208,7 @@ def parse_args():
         default="streaming_eval_results.jsonl",
     )
 
-    p.add_argument(
-        "--steps_ms",
-        type=int,
-        nargs="+",
-        default=[200, 500, 1000],
-    )
+    add_streaming_arguments(p)
 
     p.add_argument(
         "--max_samples",
@@ -316,35 +276,18 @@ def main():
     asr.streaming_transcribe = MethodType(streaming_transcribe_dialogue, asr)
     asr.finish_streaming_transcribe = MethodType(finish_streaming_transcribe_dialogue, asr)
 
-    query = """You are a streaming dialogue transcriber.
+    query = dialogue_prompt(data_args.disable_events)
 
-Transcribe the speech from Speaker A and Speaker B.
-
-Use special tokens to represent dialogue events:
-
-<ts> : turn switch
-<te> : turn end
-<bc> : backchannel
-<pause> : speaker pause
-<silence> : conversation silence
-
-Output the transcript in chronological order."""
-
-    processor = AutoProcessor.from_pretrained(
-        "Qwen/Qwen3-ASR-1.7B",
-        fix_mistral_regex=True,
-    )
-
-    asr.processor = processor
-
-    annotation_paths = [str(path) for path in Path(data_args.data_dir).glob("*.jsonl")]
+    # 所有进程必须使用相同的全局样本顺序。
+    annotation_paths = sorted(str(path) for path in Path(data_args.data_dir).glob("*.jsonl"))
 
     dataset = DualChannelConvDataset(
         annotation_paths=annotation_paths,
-        processor=processor,
+        processor=asr.processor,
         audio_root_a=data_args.audio_root_a,
         audio_root_b=data_args.audio_root_b,
         query=query,
+        disable_events=data_args.disable_events,
     )
 
     output_path = rank_output_path(
@@ -355,19 +298,14 @@ Output the transcript in chronological order."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     summary = {}
-    processed = 0
+    total = len(dataset)
+    if data_args.max_samples > 0:
+        total = min(total, data_args.max_samples)
+    indices = range(shard_id, total, num_shards)
 
     with output_path.open("w", encoding="utf-8") as fout:
-        for sample_idx, data in enumerate(dataset):
-            # 如果 max_samples 表示全局前 N 个样本，就把这个判断放在分片前
-            if data_args.max_samples > 0 and sample_idx >= data_args.max_samples:
-                break
-
-            # sample-level data parallel
-            if sample_idx % num_shards != shard_id:
-                continue
-
-            processed += 1
+        for processed, sample_idx in enumerate(indices, start=1):
+            data = dataset[sample_idx]
 
             print(
                 f"\n\n========== shard {shard_id}/{num_shards}, "
@@ -392,6 +330,7 @@ Output the transcript in chronological order."""
                     wav16k_a=wav16k_a,
                     wav16k_b=wav16k_b,
                     step_ms=step_ms,
+                    packet_ms=data_args.packet_ms,
                     query=query,
                 )
 
@@ -400,6 +339,7 @@ Output the transcript in chronological order."""
                 metrics = compute_metrics(
                     pred_text=pred_text,
                     ref_text=ref_text,
+                    disable_events=data_args.disable_events,
                 )
 
                 update_summary(summary, step_ms, metrics)
@@ -410,6 +350,8 @@ Output the transcript in chronological order."""
                     "shard_id": shard_id,
                     "num_shards": num_shards,
                     "step_ms": step_ms,
+                    "packet_ms": data_args.packet_ms,
+                    "disable_events": data_args.disable_events,
                     "audio_path_a": audio_path_a,
                     "audio_path_b": audio_path_b,
                     "pred_text": pred_text,
@@ -423,13 +365,15 @@ Output the transcript in chronological order."""
                 fout.flush()
 
                 spk_micro_cer = metrics["speaker_cer"]["micro_avg"]["cer"]
-                event_f1 = metrics["special_token_f1_sequence"]["f1"]
+                event_info = ""
+                if not data_args.disable_events:
+                    event_info = f" special_seq_F1={metrics['special_token_f1_sequence']['f1']:.4f}"
 
                 print(
                     f"[metrics] shard={shard_id} "
                     f"step={step_ms}ms "
                     f"speaker_micro_CER={spk_micro_cer:.4f} "
-                    f"special_seq_F1={event_f1:.4f}"
+                    f"{event_info}"
                 )
 
     summary = finalize_summary(summary)

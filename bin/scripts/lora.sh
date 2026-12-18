@@ -1,3 +1,4 @@
+# Append --disable_events for ASR-only supervision with speaker tags.
 export CUDA_VISIBLE_DEVICES=0,1
 torchrun \
   --master_port=29501 \
@@ -21,4 +22,4 @@ torchrun \
   --epochs 4 \
   --save_steps 500 \
   --report_to tensorboard \
-  --resume 1
+  --resume 1 "$@"

@@ -89,7 +89,12 @@ def extract_user_parts(record):
     utterances = user_msg["content"][0]["utterances"]
     conv_id = user_msg["content"][1]["id"]
 
-    text_stream = assistant_msg["content"][0]["text_stream"]
+    text_stream = assistant_msg["content"][0].get("text_stream")
+    if not text_stream:
+        raise ValueError(
+            "Streaming ASR requires a nonempty, time-aligned text_stream with ASR tokens; "
+            "use nonstreaming training for utterance-only annotations."
+        )
 
     return conv_id, utterances, text_stream
 
@@ -196,6 +201,7 @@ def build_parallel_utterance_prefix_target(
     cutoff_time: float,
     add_language_prefix: bool = True,
     include_empty_speaker: bool = False,
+    disable_events: bool = False,
 ):
     """
     按 utterance 的起始时间输出，事件 token 放在 speaker tag 外面。
@@ -203,6 +209,7 @@ def build_parallel_utterance_prefix_target(
     两个 speaker 发生重叠时，较早开始的 utterance 截止到后开始的
     utterance 的 start。被截断的文本必须从带时间戳的 text_stream 重建，
     这样不会把较早 speaker 的重叠文本输出到较晚 speaker 之后。
+    disable_events=True 时保留双方重叠文本，仅去掉事件后缀。
 
     输出形式:
       language Japanese<asr_text>
@@ -237,7 +244,7 @@ def build_parallel_utterance_prefix_target(
         # utterance 从该时刻起的重叠文本。后开始的 utterance 会在后续
         # iteration 中按时间顺序正常输出。
         visible_end = u_end
-        for later in utts[index + 1:]:
+        for later in ([] if disable_events else utts[index + 1:]):
             later_start = float(later["start"])
             if later_start >= u_end:
                 break
@@ -266,7 +273,7 @@ def build_parallel_utterance_prefix_target(
 
         # 事件描述的是原 utterance 的结束状态，只有原 utterance 完整进入
         # 当前 prefix 后才输出。
-        if utterance_completed:
+        if utterance_completed and not disable_events:
             suffix = build_event_suffix_from_utterance(u)
             if suffix:
                 pieces.append(suffix)
@@ -291,6 +298,7 @@ class IncrementalDualChannelConvDataset(Dataset):
         max_context_secs: Optional[float] = None,
         include_event_times: bool = True,
         target_mode: str = "cumulative",
+        disable_events: bool = False,
     ):
         super().__init__()
 
@@ -305,7 +313,8 @@ class IncrementalDualChannelConvDataset(Dataset):
         self.chunk_secs = chunk_secs
         self.min_audio_secs = min_audio_secs
         self.max_context_secs = max_context_secs
-        self.include_event_times = include_event_times
+        self.disable_events = disable_events
+        self.include_event_times = include_event_times and not disable_events
         self.target_mode = target_mode
 
         self.record_handles = []
@@ -340,7 +349,9 @@ class IncrementalDualChannelConvDataset(Dataset):
             record = self.load_record_by_handle(handle)
             conv_id, utterances, text_stream = extract_user_parts(record)
 
-            t_start, t_end = get_dialog_time_range(utterances, text_stream)
+            t_start, t_end = get_dialog_time_range(
+                utterances, None if self.disable_events else text_stream
+            )
         
             cutoff_times = build_cutoff_times(
                 t_start=t_start,
@@ -439,7 +450,9 @@ class IncrementalDualChannelConvDataset(Dataset):
         record = self.load_record_by_handle(handle)
 
         conv_id, utterances, text_stream = extract_user_parts(record)
-        t_start, t_end = get_dialog_time_range(utterances, text_stream)
+        t_start, t_end = get_dialog_time_range(
+            utterances, None if self.disable_events else text_stream
+        )
 
         cutoff = sample["cutoff"]
         prev_cutoff = sample["prev_cutoff"]
@@ -455,6 +468,7 @@ class IncrementalDualChannelConvDataset(Dataset):
                 text_stream=text_stream,
                 cutoff_time=cutoff,
                 add_language_prefix=True,
+                disable_events=self.disable_events,
             )
         else:
             # delta 模式：只输出上一个 cutoff 到当前 cutoff 之间新增的 token
@@ -468,6 +482,7 @@ class IncrementalDualChannelConvDataset(Dataset):
                 text_stream=delta_stream,
                 cutoff_time=cutoff,
                 add_language_prefix=True,
+                disable_events=self.disable_events,
             )
 
         prefix_text = self._build_conversation_prefix()
@@ -490,11 +505,7 @@ class IncrementalDualChannelConvDataset(Dataset):
 def save_dataset_samples_for_inspection(
     dataset: Dataset,
     output_dir: str | Path,
-<<<<<<< HEAD
     num_samples: int = 100,
-=======
-    num_samples: int = 10,
->>>>>>> aa6d943dec1b90aeae264c96fc2f1eeb7b572e23
     start_index: int = 0,
     save_stereo: bool = True,
 ) -> list[Path]:
@@ -707,11 +718,7 @@ Output the transcript in chronological order."""
     saved_dirs = save_dataset_samples_for_inspection(
         dataset=ds,
         output_dir="debug_streaming_samples",
-<<<<<<< HEAD
         num_samples=100,
-=======
-        num_samples=10,
->>>>>>> aa6d943dec1b90aeae264c96fc2f1eeb7b572e23
         start_index=0,
     )
     print(saved_dirs)
@@ -731,9 +738,9 @@ Output the transcript in chronological order."""
             breakpoint()
         logger.info(f"target_texts: {batch['target_texts']}")
         logger.info(f"num input features: {batch['input_features'].size()}")
-        logger.info(f"attention mask size: {batch["attention_mask"].size()}")
-        logger.info(f"feature attention mask size: {batch["feature_attention_mask"].size()}")
-        logger.info(f"input ids size:{batch["input_ids"].size()}")
+        logger.info(f"attention mask size: {batch['attention_mask'].size()}")
+        logger.info(f"feature attention mask size: {batch['feature_attention_mask'].size()}")
+        logger.info(f"input ids size:{batch['input_ids'].size()}")
         logger.info(f"labels size: {batch['labels'].size()}")
         input_ids = batch["input_ids"]
         input_ids = processor.batch_decode(input_ids, skip_special_tokens=False)

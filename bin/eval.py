@@ -6,11 +6,12 @@ import numpy as np
 from types import MethodType
 
 import torch
-from torch.utils.data import DataLoader, DistributedSampler
-from transformers import GenerationConfig
+from torch.utils.data import DataLoader
+from transformers import AutoProcessor
 
 from data import DualChannelConvDataset, DataCollatorForDualChannelQwen3ASRFinetuning
-from data.collator import build_dual_channel_position_ids
+from constants import dialogue_prompt
+from inference.channel_emb import ChannelASR
 from infer_utils import speaker_cer, special_token_f1_sequence
 from qwen_asr import Qwen3ASRModel
 from inference import dual_channel_forward
@@ -97,6 +98,7 @@ def parse_args():
     p.add_argument("--num_workers", type=int, default=16)
     p.add_argument("--max_new_tokens", type=int, default=256)
 
+    p.add_argument("--disable_events", action="store_true")
     p.add_argument("--use_pos_emb", action='store_true')
     p.add_argument("--use_channel_emb", action='store_true')
 
@@ -137,11 +139,13 @@ def rank_output_path(base_path: str | Path, shard_id: int, num_shards: int) -> P
         f"{base_path.stem}.rank{shard_id}{base_path.suffix}"
     )
     
-def compute_metrics(pred_text: str, ref_text: str):
+def compute_metrics(pred_text: str, ref_text: str, disable_events=False):
     pred_text = normalize_text_for_eval(pred_text)
     ref_text = normalize_text_for_eval(ref_text)
 
     cer_res = speaker_cer(pred_text, ref_text)
+    if disable_events:
+        return {"speaker_cer": cer_res}
     f1_res = special_token_f1_sequence(pred_text, ref_text)
 
     return {
@@ -181,6 +185,9 @@ def update_summary(summary: dict, metrics: dict):
             item["speaker"][spk]["edits"] += int(cer[spk].get("edits", 0))
             item["speaker"][spk]["ref_chars"] += int(cer[spk].get("ref_chars", 0))
 
+    if "special_token_f1_sequence" not in metrics:
+        item.pop("special_sequence", None)
+        return
     f1 = metrics["special_token_f1_sequence"]
 
     # 兼容你之前那个函数的字段名
@@ -191,35 +198,6 @@ def update_summary(summary: dict, metrics: dict):
     item["special_sequence"]["tp"] += int(tp)
     item["special_sequence"]["fp"] += int(fp)
     item["special_sequence"]["fn"] += int(fn)
-
-def patch_outer_forward(model):
-    cls = model.__class__
-    if getattr(cls, "_eval_forward_patched", False):
-        return
-
-    if not hasattr(model, "thinker") or not hasattr(model.thinker, "forward"):
-        raise RuntimeError("Cannot patch forward: model has no `.thinker.forward`.")
-
-    def forward(
-        self,
-        input_ids=None,
-        attention_mask=None,
-        input_features=None,
-        feature_attention_mask=None,
-        labels=None,
-        **kwargs,
-    ):
-        return self.thinker.forward(
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            input_features=input_features,
-            feature_attention_mask=feature_attention_mask,
-            labels=labels,
-            **kwargs,
-        )
-
-    cls.forward = forward
-    cls._eval_forward_patched = True
 
 def move_batch_to_device(batch, device, dtype):
     out = {}
@@ -258,6 +236,8 @@ def finalize_summary(summary):
             ref_chars = stat["ref_chars"]
             stat["cer"] = edits / max(ref_chars, 1)
 
+        if "special_sequence" not in item:
+            continue
         s = item["special_sequence"]
         tp, fp, fn = s["tp"], s["fp"], s["fn"]
 
@@ -276,52 +256,26 @@ def main() -> None:
     
     rank = int(os.environ.get("RANK", 0))
     world_size = int(os.environ.get("WORLD_SIZE", 1))
+    if not 0 <= rank < world_size:
+        raise ValueError(f"Invalid rank {rank} for world size {world_size}")
     if torch.cuda.is_available():
-        device = f"cuda:{rank % torch.cuda.device_count()}"
+        local_rank = int(os.environ.get("LOCAL_RANK", rank % torch.cuda.device_count()))
+        torch.cuda.set_device(local_rank)
+        device = f"cuda:{local_rank}"
     else:
         device = "cpu"
-    ASR_MODEL_PATH = data_args.model_path
-    
-    asr_wrapper = Qwen3ASRModel.from_pretrained(
-        ASR_MODEL_PATH,
-        dtype=torch.bfloat16 if torch.cuda.is_available() else torch.float32,
-        # attn_implementation="flash_attention_2",
-        max_inference_batch_size=32,
-        max_new_tokens=data_args.max_new_tokens,
-        device_map=device
-    )
-    
-    query = """You are a dialogue transcriber.
-
-Transcribe the speech from Speaker A and Speaker B.
-
-Use special tokens to represent dialogue events:
-
-<ts> : turn switch
-<te> : turn end
-<bc> : backchannel
-<pause> : speaker pause
-<silence> : conversation silence
-
-Output the transcript in chronological order."""
-    
-    model = asr_wrapper.model
-    processor = asr_wrapper.processor
+    dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
+    if data_args.use_channel_emb:
+        model = ChannelASR.load_checkpoint(data_args.model_path, dtype=dtype, device_map=device)
+        processor = AutoProcessor.from_pretrained(data_args.model_path, fix_mistral_regex=True)
+    else:
+        wrapper = Qwen3ASRModel.from_pretrained(data_args.model_path, dtype=dtype, device_map=device)
+        model, processor = wrapper.model, wrapper.processor
     model.eval()
-
     if data_args.use_pos_emb or data_args.use_channel_emb:
         model.thinker.forward = MethodType(dual_channel_forward, model.thinker)
-        
-        if data_args.use_channel_emb and not hasattr(model.thinker, "audio_channel_embed"):
-            raise RuntimeError(
-                "use_channel_emb=True requires model.thinker.audio_channel_embed. "
-                "Load a checkpoint that contains this module or run without --use_channel_emb."
-            )
-        
-    patch_outer_forward(model)
 
-    model.generation_config = GenerationConfig.from_model_config(model.config)
-
+    query = dialogue_prompt(data_args.disable_events)
     annotation_paths = expand_annotation_paths(data_args.data_dir)
 
     dataset = DualChannelConvDataset(
@@ -330,25 +284,23 @@ Output the transcript in chronological order."""
         audio_root_a=data_args.audio_root_a,
         audio_root_b=data_args.audio_root_b,
         query=query,
+        disable_events=data_args.disable_events,
     )
 
-    sampler = DistributedSampler(
-        dataset=dataset,
-        num_replicas=world_size,
-        rank=rank,
-        shuffle=False,
+    # Independent inference workers need neither padding nor equal batch counts.
+    sampler = range(rank, len(dataset), world_size)
+    collator = DataCollatorForDualChannelQwen3ASRFinetuning(
+        processor=processor, use_channel_emb=data_args.use_channel_emb,
+        use_pos_emb=data_args.use_pos_emb, inference_mode=True,
     )
-    collator = DataCollatorForDualChannelQwen3ASRFinetuning(processor=processor,
-                                                            use_channel_emb=data_args.use_channel_emb,
-                                                            use_pos_emb=data_args.use_pos_emb)
-    
+
     dataloader = DataLoader(
         dataset=dataset,
         batch_size=data_args.batch_size,
         sampler=sampler,
         num_workers=data_args.num_workers,
         collate_fn=collator,
-        pin_memory=True,
+        pin_memory=torch.cuda.is_available(),
     )
     
     output_path = rank_output_path(
@@ -374,6 +326,8 @@ Output the transcript in chronological order."""
             model_device, model_dtype = get_model_device_dtype(model)
             batch = move_batch_to_device(batch, model_device, model_dtype)
 
+            if data_args.use_pos_emb:
+                batch["shared_positions"] = batch.pop("position_ids")
             outputs = model.generate(
                 **batch,
                 max_new_tokens=data_args.max_new_tokens,
@@ -399,14 +353,19 @@ Output the transcript in chronological order."""
                 pred_text = normalize_text_for_eval(pred)
                 
                 metrics = compute_metrics(
-                    pred_text=pred,
+                    pred_text=pred_text,
+                    disable_events=data_args.disable_events,
                     ref_text=ref_text,
                 )
 
                 update_summary(summary, metrics)
                 
                 result = {
-                    "sample_idx": int(batch_idx*data_args.batch_size + i),
+                    "sample_idx": sampler[batch_idx * data_args.batch_size + i],
+                    "shard_id": rank,
+                    "num_shards": world_size,
+                    "dataset_size": len(dataset),
+                    "disable_events": data_args.disable_events,
                     "pred_text": pred_text,
                     "pred_raw": pred,
                     "ref_text": ref_text,

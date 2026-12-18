@@ -1,7 +1,7 @@
 # merge_lora_qwen3asr.py
 import argparse
 import torch
-from peft import PeftModel
+from peft import PeftConfig, PeftModel
 from qwen_asr import Qwen3ASRModel
 
 from transformers import GenerationConfig
@@ -43,23 +43,25 @@ def main():
         dtype = torch.float32
 
     # 1. 先加载原始 Qwen3-ASR
-    asr_wrapper = Qwen3ASRModel.from_pretrained(
-        args.base_model,
-        dtype=dtype,
-        device_map="cpu",   # 合并建议先放 CPU，省显存
-    )
-
-    model = asr_wrapper.model
-    processor = asr_wrapper.processor
+    adapter_config = PeftConfig.from_pretrained(args.lora_path)
+    if "audio_channel_embed" in (adapter_config.modules_to_save or []):
+        from inference.channel_emb import ChannelASR
+        from transformers import AutoProcessor
+        model = ChannelASR.load_checkpoint(args.base_model, allow_new=True, dtype=dtype)
+        processor = AutoProcessor.from_pretrained(args.base_model, fix_mistral_regex=True)
+    else:
+        wrapper = Qwen3ASRModel.from_pretrained(args.base_model, dtype=dtype, device_map="cpu")
+        model, processor = wrapper.model, wrapper.processor
 
     # 2. 尽量从 LoRA checkpoint 加载 tokenizer / processor
     #    因为你训练时 add_tokens 了特殊 token
     try:
-        processor = asr_wrapper.processor.__class__.from_pretrained(args.lora_path)
+        processor = type(processor).from_pretrained(args.lora_path, fix_mistral_regex=True)
         print(f"[info] Loaded processor from {args.lora_path}")
     except Exception as e:
         print(f"[warn] Failed to load processor from lora_path, use base processor instead: {e}")
-
+    if len(processor.tokenizer) > model.thinker.get_input_embeddings().num_embeddings:
+        model.thinker.resize_token_embeddings(len(processor.tokenizer))
 
     # 4. 加载 LoRA adapter
     model = PeftModel.from_pretrained(

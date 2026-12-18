@@ -14,15 +14,16 @@ import torch.nn.functional as F
 from qwen_asr import Qwen3ASRModel
 from transformers import (GenerationConfig, Trainer, TrainerCallback,
                           TrainingArguments)
-from peft import LoraConfig, get_peft_model
 
 from data.dataset import DualChannelConvDataset
 from data.streaming_dataset import IncrementalDualChannelConvDataset
 from data.collator import DataCollatorForDualChannelQwen3ASRFinetuning
 
 from inference import dual_channel_forward
+from inference.channel_emb import ChannelASR
+from transformers import AutoProcessor
 from constants import (TS_TOKEN, TE_TOKEN, BC_TOKEN, PAUSE_TOKEN, SILENCE_TOKEN,
-                       SPEAKER_TOKENS, DEFAULT_CHUNK_SECS)
+                       SPEAKER_TOKENS, DEFAULT_CHUNK_SECS, dialogue_prompt)
 
 
 
@@ -139,13 +140,14 @@ def copy_required_hf_files_for_qwen_asr(src_dir: str, dst_dir: str):
     ]
     for fn in required:
         src = os.path.join(src_dir, fn)
-        if os.path.exists(src):
+        if os.path.exists(src) and not os.path.exists(os.path.join(dst_dir, fn)):
             shutil.copy2(src, os.path.join(dst_dir, fn))
 
 
 class MakeEveryCheckpointInferableCallback(TrainerCallback):
-    def __init__(self, base_model_path: str):
+    def __init__(self, base_model_path: str, processor):
         self.base_model_path = base_model_path
+        self.processor = processor
 
     def on_save(self, args: TrainingArguments, state, control, **kwargs):
         if args.process_index != 0:
@@ -156,11 +158,13 @@ class MakeEveryCheckpointInferableCallback(TrainerCallback):
             ckpt_dir = kwargs.get("checkpoint", ckpt_dir)
 
         copy_required_hf_files_for_qwen_asr(self.base_model_path, ckpt_dir)
+        self.processor.save_pretrained(ckpt_dir)
         return control
     
 def maybe_enable_lora(model, args_cli):
     if not args_cli.lora_enable:
         return model
+    from peft import LoraConfig, get_peft_model
 
     target_modules = [
         x.strip() for x in args_cli.lora_target_modules.split(",") if x.strip()
@@ -172,7 +176,9 @@ def maybe_enable_lora(model, args_cli):
         lora_dropout=args_cli.lora_dropout,
         bias="none",
         task_type="CAUSAL_LM",
-        modules_to_save=["audio_channel_embed"],
+        modules_to_save=["embed_tokens", "lm_head"] + (
+            ["audio_channel_embed"] if args_cli.use_channel_emb else []
+        ),
     )
     model = get_peft_model(model, lora_config)
     model.print_trainable_parameters()
@@ -238,6 +244,8 @@ def parse_args():
     p.add_argument("--report_to", type=str, default=None)
     p.add_argument("--use_pos_emb", action='store_true')
     p.add_argument("--use_channel_emb", action='store_true')
+    p.add_argument("--disable_events", action="store_true",
+                   help="Train dual-channel ASR with speaker tags only; ignore dialogue events.")
     p.add_argument("--event_token_weight", type=float, default=2.0,
                    help="Loss weight for ts/te/bc/pause/silence tokens (default: 2).")
     p.add_argument("--speaker_token_weight", type=float, default=1.0,
@@ -261,7 +269,7 @@ def parse_args():
     p.add_argument("--pin_memory", type=int, default=1)
     p.add_argument("--persistent_workers", type=int, default=1)
     p.add_argument("--prefetch_factor", type=int, default=2)
-    p.add_argument("--chunk_secs", type=int, default=DEFAULT_CHUNK_SECS)
+    p.add_argument("--chunk_secs", type=float, default=DEFAULT_CHUNK_SECS)
     p.add_argument(
         "--data_version",
         type=str,
@@ -279,6 +287,8 @@ def parse_args():
     p.add_argument("--resume", type=int, default=0)
 
     args = p.parse_args()
+    if not math.isfinite(args.chunk_secs) or args.chunk_secs <= 0:
+        p.error("--chunk_secs must be finite and greater than zero")
     for name in ("event_token_weight", "speaker_token_weight"):
         weight = getattr(args, name)
         if not math.isfinite(weight) or weight <= 0:
@@ -289,51 +299,33 @@ def make_dialogue_module(processor,
                         data_args,
                         query) -> Dict:
     """Make dataset and collator for supervised fine-tuning."""
-    if data_args.data_dir is not None:
+    def build_dataset(location):
+        path = Path(location)
+        paths = [path] if path.is_file() else sorted(path.glob("*.jsonl"))
+        if not paths:
+            raise ValueError(f"No annotation files found at {location!r}")
+        kwargs = dict(
+            annotation_paths=[str(p) for p in paths],
+            processor=processor,
+            audio_root_a=data_args.audio_root_a,
+            audio_root_b=data_args.audio_root_b,
+            query=query,
+            disable_events=data_args.disable_events,
+        )
         if data_args.data_version == "nonstreaming":
-            train_dataset = DualChannelConvDataset(
-                annotation_paths=[str(path) for path in Path(data_args.data_dir).glob("*.jsonl")],
-                processor=processor,
-                audio_root_a=data_args.audio_root_a,
-                audio_root_b=data_args.audio_root_b,
-                query=query
-            )
+            dataset = DualChannelConvDataset(**kwargs)
         elif data_args.data_version == "streaming":
-            train_dataset = IncrementalDualChannelConvDataset(
-                annotation_paths=[str(path) for path in Path(data_args.data_dir).glob("*.jsonl")],
-                processor=processor,
-                audio_root_a=data_args.audio_root_a,
-                audio_root_b=data_args.audio_root_b,
-                chunk_secs=data_args.chunk_secs,
-                min_audio_secs=0.5,
+            dataset = IncrementalDualChannelConvDataset(
+                **kwargs, chunk_secs=data_args.chunk_secs, min_audio_secs=0.5,
             )
         else:
             raise ValueError("Invalid data_args.data_version")
-    else:
-        raise ValueError("data_args.data_path is None")
-    
-    if data_args.validate_dir is not None:
-        if data_args.data_version == "nonstreaming":
-            validate_dataset = DualChannelConvDataset(
-                annotation_paths=[str(path) for path in Path(data_args.validate_dir).glob("*.jsonl")],
-                processor=processor,
-                audio_root_a=data_args.audio_root_a,
-                audio_root_b=data_args.audio_root_b,
-                query=query
-            )
-        elif data_args.data_version == "streaming":
-            validate_dataset = IncrementalDualChannelConvDataset(
-                annotation_paths=[str(path) for path in Path(data_args.validate_dir).glob("*.jsonl")],
-                processor=processor,
-                audio_root_a=data_args.audio_root_a,
-                audio_root_b=data_args.audio_root_b,
-                chunk_secs=data_args.chunk_secs,
-                min_audio_secs=0.5,
-            )
-        else:
-            raise ValueError("Invalid data_args.data_version")
-    else:
-        validate_dataset = None
+        if len(dataset) == 0:
+            raise ValueError(f"No training samples found at {location!r}")
+        return dataset
+
+    train_dataset = build_dataset(data_args.data_dir)
+    validate_dataset = build_dataset(data_args.validate_dir) if data_args.validate_dir else None
     
     data_collator = DataCollatorForDualChannelQwen3ASRFinetuning(processor=processor,
                                                                  use_channel_emb=data_args.use_channel_emb,
@@ -351,25 +343,24 @@ def main():
         raise ValueError("TRAIN_FILE is required (json/jsonl). Needs fields: audio, text, optional prompt")
 
     use_bf16 = torch.cuda.is_available() and torch.cuda.get_device_capability(0)[0] >= 8
-    asr_wrapper = Qwen3ASRModel.from_pretrained(
-        args_cli.model_path,
-        dtype=torch.bfloat16 if use_bf16 else torch.float16,
-        device_map=None,
-    )
-    model = asr_wrapper.model
-    processor = asr_wrapper.processor
-    new_tokens = [
-        TE_TOKEN,
-        TS_TOKEN,
-        BC_TOKEN,
-        PAUSE_TOKEN,
-        SILENCE_TOKEN,
+    dtype = torch.bfloat16 if use_bf16 else torch.float16
+    if args_cli.use_channel_emb:
+        model = ChannelASR.load_checkpoint(args_cli.model_path, allow_new=True, dtype=dtype)
+        processor = AutoProcessor.from_pretrained(args_cli.model_path, fix_mistral_regex=True)
+    else:
+        asr_wrapper = Qwen3ASRModel.from_pretrained(args_cli.model_path, dtype=dtype, device_map=None)
+        model, processor = asr_wrapper.model, asr_wrapper.processor
+    new_tokens = ([] if args_cli.disable_events else [
+        TE_TOKEN, TS_TOKEN, BC_TOKEN, PAUSE_TOKEN, SILENCE_TOKEN,
+    ]) + [
         SPEAKER_TOKENS["A"][0],
         SPEAKER_TOKENS["A"][1],
         SPEAKER_TOKENS["B"][0],
         SPEAKER_TOKENS["B"][1],
     ]
     processor.tokenizer.add_tokens(new_tokens, special_tokens=False)
+    if len(processor.tokenizer) > model.thinker.get_input_embeddings().num_embeddings:
+        model.thinker.resize_token_embeddings(len(processor.tokenizer))
     event_tokens = {TS_TOKEN, TE_TOKEN, BC_TOKEN, PAUSE_TOKEN, SILENCE_TOKEN}
     token_id_weights = {}
     for token in new_tokens:
@@ -381,26 +372,9 @@ def main():
             else args_cli.speaker_token_weight
         )
     
-    query = """You are a streaming dialogue transcriber.
+    query = dialogue_prompt(args_cli.disable_events)
 
-        Transcribe the speech from Speaker A and Speaker B.
-
-        Use special tokens to represent dialogue events:
-
-        <ts> : turn switch
-        <te> : turn end
-        <bc> : backchannel
-        <pause> : speaker pause
-        <silence> : conversation silence
-
-        Output the transcript in chronological order."""
-    
     if args_cli.use_channel_emb:
-        hidden_size = model.thinker.config.text_config.hidden_size
-        model.thinker.audio_channel_embed = torch.nn.Embedding(2, hidden_size).to(
-            next(model.thinker.parameters()).device
-        )
-        
         model.thinker.forward = MethodType(dual_channel_forward, model.thinker)
         
     patch_outer_forward(model)
@@ -426,13 +400,13 @@ def main():
         warmup_ratio=args_cli.warmup_ratio,
         dataloader_num_workers=args_cli.num_workers,
         dataloader_pin_memory=(args_cli.pin_memory == 1),
-        dataloader_persistent_workers=(args_cli.persistent_workers == 1),
+        dataloader_persistent_workers=(args_cli.persistent_workers == 1 and args_cli.num_workers > 0),
         dataloader_prefetch_factor=args_cli.prefetch_factor if args_cli.num_workers > 0 else None,
         save_strategy=args_cli.save_strategy,
         save_steps=args_cli.save_steps,
         save_total_limit=args_cli.save_total_limit,
         save_safetensors=True,
-        eval_strategy="steps",
+        eval_strategy="steps" if data_module["eval_dataset"] is not None else "no",
         eval_steps=args_cli.save_steps,
         do_eval=bool(args_cli.validate_dir),
         bf16=use_bf16,
@@ -440,7 +414,7 @@ def main():
         ddp_find_unused_parameters=False,
         remove_unused_columns=False,
         report_to=args_cli.report_to,
-            deepspeed=args_cli.deepspeed
+        deepspeed=args_cli.deepspeed,
     )
 
     if training_args.process_index == 0:
@@ -454,8 +428,10 @@ def main():
         token_id_weights=token_id_weights,
         args=training_args,
         **data_module,
-        tokenizer=processor.tokenizer,
-        callbacks=[MakeEveryCheckpointInferableCallback(base_model_path=args_cli.model_path)],
+        processing_class=processor,
+        callbacks=[MakeEveryCheckpointInferableCallback(
+            base_model_path=args_cli.model_path, processor=processor,
+        )],
     )
 
     resume_from = (args_cli.resume_from or "").strip()

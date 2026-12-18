@@ -1,7 +1,39 @@
 import torch
 import torch.nn as nn
 
-from qwen_asr.core.transformers_backend.modeling_qwen3_asr import Qwen3ASRThinkerCausalLMOutputWithPast, _get_feat_extract_output_lengths
+from qwen_asr.core.transformers_backend.modeling_qwen3_asr import (
+    Qwen3ASRForConditionalGeneration, Qwen3ASRThinkerCausalLMOutputWithPast,
+    _get_feat_extract_output_lengths,
+)
+
+
+class ChannelASR(Qwen3ASRForConditionalGeneration):
+    """Register the extra embedding before Transformers loads the checkpoint."""
+
+    def __init__(self, config):
+        super().__init__(config)
+        self.thinker.audio_channel_embed = nn.Embedding(2, self.thinker.config.text_config.hidden_size)
+
+    @classmethod
+    def load_checkpoint(cls, path, *, allow_new=False, **kwargs):
+        model, info = cls.from_pretrained(path, output_loading_info=True, **kwargs)
+        if any(k.endswith("audio_channel_embed.weight") for k in info["missing_keys"]):
+            if not allow_new:
+                raise ValueError(f"{path} has no trained audio_channel_embed.weight")
+            model.thinker.audio_channel_embed.reset_parameters()
+        return model
+
+
+def generation_positions(prefix, cache_position):
+    # Qwen clears position_ids during generation. Keep the original prefix separately
+    # and continue from its last shared position, not the physical KV cache offset.
+    width = prefix.size(1)
+    offsets = cache_position.to(prefix.device)
+    return torch.where(
+        offsets < width,
+        prefix.index_select(1, offsets.clamp_max(width - 1)),
+        prefix[:, -1:] + offsets - width + 1,
+    )
 
 
 def dual_channel_forward(
@@ -18,9 +50,12 @@ def dual_channel_forward(
     labels=None,
     use_cache=None,
     cache_position=None,
-    audio_channel_ids=None,   # 新增
+    audio_channel_ids=None,
+    shared_positions=None,
     **kwargs,
 ):
+    if shared_positions is not None:
+        position_ids = generation_positions(shared_positions, cache_position)
     if inputs_embeds is None:
         inputs_embeds = self.get_input_embeddings()(input_ids)
 

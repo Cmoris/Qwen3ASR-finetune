@@ -1,6 +1,8 @@
 import argparse
 import glob
 import json
+import re
+import warnings
 from pathlib import Path
 
 from infer_utils import SPECIAL_TOKENS, special_token_classification_metrics
@@ -34,6 +36,10 @@ def update_summary(item, metrics):
         target["edits"] += int(source.get("edits", 0))
         target["ref_chars"] += int(source.get("ref_chars", 0))
 
+    if "special_token_f1_sequence" not in metrics:
+        item.pop("special_sequence", None)
+        item.pop("special_token_classification", None)
+        return
     sequence = metrics["special_token_f1_sequence"]
     item["special_sequence"]["tp"] += int(
         sequence.get("tp_lcs", sequence.get("tp", 0))
@@ -60,6 +66,8 @@ def finalize_summary(item):
     for stat in item["speaker"].values():
         stat["cer"] = stat["edits"] / max(stat["ref_chars"], 1)
 
+    if "special_sequence" not in item:
+        return {"overall": item}
     sequence = item["special_sequence"]
     precision, recall, f1 = precision_recall_f1(
         sequence["tp"], sequence["fp"], sequence["fn"]
@@ -113,41 +121,34 @@ def finalize_summary(item):
     return {"overall": item}
 
 
-def sampler_identity(row):
-    """Fields stable across duplicate DistributedSampler evaluations."""
-    return (
-        str(row.get("conv_ids", "")),
-        row.get("ref_text", ""),
-        row.get("pred_text", ""),
-    )
+def ordered_rows(shards, legacy_size=None, keep_padding=False):
+    rows = [row for shard in shards for row in shard]
+    if not rows:
+        raise ValueError("No evaluation samples found")
+    if len({row.get("disable_events", False) for row in rows}) != 1:
+        raise ValueError("Cannot mix event and ASR-only results")
+    if any("num_shards" in row for row in rows):
+        size = rows[0].get("dataset_size")
+        rows.sort(key=lambda row: row["sample_idx"])
+        if size != len(rows):
+            raise ValueError(f"Expected {size} samples, got {len(rows)}")
+        for index, row in enumerate(rows):
+            if (row.get("dataset_size") != size or row.get("num_shards") != len(shards)
+                    or row.get("shard_id") != index % len(shards) or row["sample_idx"] != index):
+                raise ValueError(f"Inconsistent or missing shard data at sample {index}")
+        return rows
 
-
-def remove_sampler_padding(shards):
-    """
-    Remove only trailing rows that duplicate a row at the head of a shard.
-
-    torch DistributedSampler pads with at most world_size - 1 samples copied
-    from the start of the dataset. Those copies occur at shard tails.
-    """
-    if len(shards) <= 1:
-        return 0
-
-    head_identities = {
-        sampler_identity(row)
-        for rows in shards
-        for row in rows[:1]
-    }
-    removed = 0
-    max_padding = len(shards) - 1
-
-    for rows in reversed(shards):
-        if removed >= max_padding:
-            break
-        if rows and sampler_identity(rows[-1]) in head_identities:
-            rows.pop()
-            removed += 1
-
-    return removed
+    # Historical files use rank-local indices. Never infer padding from ASR content.
+    indexed = [(row.get("sample_idx", i), rank, row)
+               for rank, shard in enumerate(shards) for i, row in enumerate(shard)]
+    indexed.sort(key=lambda entry: entry[:2])
+    if legacy_size is not None:
+        if not 0 <= len(rows) - legacy_size < len(shards):
+            raise ValueError("Legacy dataset size is inconsistent with shard lengths")
+        indexed = indexed[:legacy_size]
+    elif not keep_padding and len(shards) > 1:
+        warnings.warn("Legacy results may include padding. Pass --dataset_size to trim it.")
+    return [dict(row, sample_idx=i) for i, (_, _, row) in enumerate(indexed)]
 
 
 def parse_args():
@@ -160,7 +161,9 @@ def parse_args():
         help="Glob matching rank JSONL files; quote it in the shell.",
     )
     parser.add_argument("--output_jsonl", required=True)
-    parser.add_argument(
+    legacy = parser.add_mutually_exclusive_group()
+    legacy.add_argument("--dataset_size", type=int, help="Original size for legacy padded shards")
+    legacy.add_argument(
         "--keep_sampler_padding",
         action="store_true",
         help="Keep duplicate tail rows introduced by DistributedSampler.",
@@ -180,6 +183,11 @@ def main():
     if not paths:
         raise RuntimeError(f"No input files matched: {args.input_glob}")
 
+    def rank_number(path):
+        match = re.search(r"\.rank(\d+)$", path.stem)
+        return int(match.group(1)) if match else 0
+
+    paths.sort(key=rank_number)
     shards = []
     for path in paths:
         rows = []
@@ -195,25 +203,14 @@ def main():
                 rows.append(row)
         shards.append(rows)
 
-    removed = 0
-    if not args.keep_sampler_padding:
-        removed = remove_sampler_padding(shards)
-
-    indexed_rows = []
-    for shard_index, rows in enumerate(shards):
-        for row_index, row in enumerate(rows):
-            local_index = int(row.get("sample_idx", row_index))
-            indexed_rows.append(
-                (local_index, shard_index, row_index, row)
-            )
-    indexed_rows.sort(key=lambda value: value[:3])
+    ordered = ordered_rows(shards, args.dataset_size, args.keep_sampler_padding)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     summary_item = new_summary_item()
     with output_path.open("w", encoding="utf-8") as destination:
-        for merged_index, (_, _, _, row) in enumerate(indexed_rows):
+        for row in ordered:
             metrics = row.setdefault("metrics", {})
-            if "special_token_classification" not in metrics:
+            if not row.get("disable_events") and "special_token_classification" not in metrics:
                 if "pred_text" not in row or "ref_text" not in row:
                     raise KeyError(
                         "Cannot compute special-token metrics: a row is "
@@ -226,9 +223,6 @@ def main():
                     )
                 )
 
-            # rank-local sample_idx values overlap, so replace them with a
-            # globally unique index in merged order.
-            row["sample_idx"] = merged_index
             destination.write(
                 json.dumps(row, ensure_ascii=False) + "\n"
             )
@@ -239,9 +233,7 @@ def main():
     with summary_path.open("w", encoding="utf-8") as destination:
         json.dump(summary, destination, ensure_ascii=False, indent=2)
 
-    print(f"Merged {len(paths)} files and {len(indexed_rows)} samples")
-    if removed:
-        print(f"Removed {removed} DistributedSampler padding sample(s)")
+    print(f"Merged {len(paths)} files and {len(ordered)} samples")
     print(f"Saved merged results to {output_path}")
     print(f"Saved summary to {summary_path}")
 

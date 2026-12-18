@@ -43,6 +43,10 @@ def update_summary(summary, step_ms: int, metrics: dict):
             item["speaker"][spk]["edits"] += int(cer[spk].get("edits", 0))
             item["speaker"][spk]["ref_chars"] += int(cer[spk].get("ref_chars", 0))
 
+    if "special_token_f1_sequence" not in metrics:
+        item.pop("special_sequence", None)
+        item.pop("special_token_classification", None)
+        return
     f1 = metrics["special_token_f1_sequence"]
     tp = f1.get("tp_lcs", f1.get("tp", 0))
     fp = f1.get("fp", 0)
@@ -67,6 +71,8 @@ def finalize_summary(summary):
             ref_chars = stat["ref_chars"]
             stat["cer"] = edits / max(ref_chars, 1)
 
+        if "special_sequence" not in item:
+            continue
         s = item["special_sequence"]
         tp, fp, fn = s["tp"], s["fp"], s["fn"]
 
@@ -164,12 +170,14 @@ def main():
                 obj = json.loads(line)
                 rows.append(obj)
 
+    if len({bool(row.get("disable_events")) for row in rows}) > 1:
+        raise ValueError("Cannot merge event and ASR-only evaluations together")
     rows.sort(key=lambda x: (x.get("sample_idx", 0), x.get("step_ms", 0)))
 
     with output_path.open("w", encoding="utf-8") as fout:
         for obj in rows:
             metrics = obj.setdefault("metrics", {})
-            if "special_token_classification" not in metrics:
+            if not obj.get("disable_events") and "special_token_classification" not in metrics:
                 if "pred_text" not in obj or "ref_text" not in obj:
                     raise KeyError(
                         "Cannot compute special-token classification metrics: "

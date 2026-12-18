@@ -90,6 +90,7 @@ def build_conversation(
     audio_list,
     query="",
     sr=16000,
+    disable_events=False,
 ):
     conversation = []
     audio_inputs = []
@@ -125,7 +126,7 @@ def build_conversation(
 
         cur_uttrs = []
 
-        for u in chunk_info["utterances"]:
+        for u in sorted(chunk_info["utterances"], key=lambda u: (u["start"], u["end"])):
             if u["end"] < start_time:
                 continue
             if u["start"] > end_time:
@@ -137,15 +138,15 @@ def build_conversation(
                 continue
 
             suffix = ""
-            if u.get("is_turn_taking", False):
+            if not disable_events and u.get("is_turn_taking", False):
                 suffix += TS_TOKEN
-            if u.get("is_back_channel", False):
+            if not disable_events and u.get("is_back_channel", False):
                 suffix += BC_TOKEN
-            if u.get("is_pause", False):
+            if not disable_events and u.get("is_pause", False):
                 suffix += PAUSE_TOKEN
-            if u.get("is_silence", False):
+            if not disable_events and u.get("is_silence", False):
                 suffix += SILENCE_TOKEN
-            if u.get("is_turn_ending", False):
+            if not disable_events and u.get("is_turn_ending", False):
                 suffix += TE_TOKEN
 
             spk_tag = "speaker_A" if speaker == "A" else "speaker_B"
@@ -193,6 +194,7 @@ class DualChannelConvDataset(Dataset):
         audio_root_b: str,
         sample_rate:  int   = DEFAULT_SAMPLE_RATE,
         query:        Optional[str] = None,
+        disable_events: bool = False,
     ):
         super().__init__()
 
@@ -201,6 +203,7 @@ class DualChannelConvDataset(Dataset):
         self.audio_root_b   = Path(audio_root_b)
         self.sr             = sample_rate
         self.query          = query or self.QUERY
+        self.disable_events = disable_events
         # ── build seek-based handle list (same as LiveCC) ────────────────────
         self.handles: list[tuple[str, int]] = []
         for ap in annotation_paths:
@@ -213,7 +216,7 @@ class DualChannelConvDataset(Dataset):
             elif ap.endswith(".json"):
                 # single-record JSON; seek=0 sentinel handled in load_record
                 self.handles.append((ap, -1))
-                logger.warning(f"Loaded single-record {ap}")
+                logging.get_logger(__name__).info(f"Loaded single-record {ap}")
             else:
                 raise ValueError(f"Unsupported annotation format: {ap}")
 
@@ -241,8 +244,8 @@ class DualChannelConvDataset(Dataset):
         speakers = set([u["speaker"] for u in uttr])
         
         if 'A' in speakers and 'B' in speakers:
-            t_A_start, t_A_end = t_A_time[0][0], t_A_time[-1][-1]
-            t_B_start, t_B_end = t_B_time[0][0], t_B_time[-1][-1]
+            t_A_start, t_A_end = t_A_time[0][0], max(t[1] for t in t_A_time)
+            t_B_start, t_B_end = t_B_time[0][0], max(t[1] for t in t_B_time)
             t_start = min(t_A_start, t_B_start)
             t_end = max(t_A_end, t_B_end)
             audio_dict = {
@@ -251,7 +254,7 @@ class DualChannelConvDataset(Dataset):
                 "utterances": uttr,
             }
         elif 'A' in speakers:
-            t_A_start, t_A_end = t_A_time[0][0], t_A_time[-1][-1]
+            t_A_start, t_A_end = t_A_time[0][0], max(t[1] for t in t_A_time)
             t_start, t_end = t_A_start, t_A_end
             audio_dict = {
                 "A": {"audio":self.audio_root_a / f"{conv_id}_a.wav", "audio_start": t_start, "audio_end": t_end},
@@ -259,7 +262,7 @@ class DualChannelConvDataset(Dataset):
                 "utterances": uttr,
             }
         else:
-            t_B_start, t_B_end = t_B_time[0][0], t_B_time[-1][-1]
+            t_B_start, t_B_end = t_B_time[0][0], max(t[1] for t in t_B_time)
             t_start, t_end = t_B_start, t_B_end
             audio_dict = {
                 "A": None,
@@ -281,6 +284,7 @@ class DualChannelConvDataset(Dataset):
             audio_list,
             query=self.query,
             sr=self.sr,
+            disable_events=self.disable_events,
         )
 
 
@@ -288,7 +292,7 @@ class DualChannelConvDataset(Dataset):
         target_text = "language Japanese<asr_text>"+conversation[-1]["content"]
 
         prefix_text = self.processor.apply_chat_template(
-            conversation,
+            conversation[:-1],
             tokenize=False,
             add_generation_prompt=True,
         )
@@ -573,9 +577,9 @@ Output the transcript in chronological order."""
             breakpoint()
         logger.info(f"target_texts: {batch['target_texts']}")
         logger.info(f"num input features: {batch['input_features'].size()}")
-        logger.info(f"attention mask size: {batch["attention_mask"].size()}")
-        logger.info(f"feature attention mask size: {batch["feature_attention_mask"].size()}")
-        logger.info(f"input ids size:{batch["input_ids"].size()}")
+        logger.info(f"attention mask size: {batch['attention_mask'].size()}")
+        logger.info(f"feature attention mask size: {batch['feature_attention_mask'].size()}")
+        logger.info(f"input ids size:{batch['input_ids'].size()}")
         logger.info(f"labels size: {batch['labels'].size()}")
         input_ids = batch["input_ids"]
         input_ids = processor.batch_decode(input_ids, skip_special_tokens=False)
